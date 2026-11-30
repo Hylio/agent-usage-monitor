@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+packages/*/dist/
+packages/*/dist-tsc/
+packages/*/dist-mcp/
+packages/*/dist-tray/
+release/
+
+# .NET / Visual Studio
+apps/tray-win/bin/
+apps/tray-win/obj/
+*.user
+*.suo
+.vs/
+
+# Logs & OS junk
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Local secrets / env
+.env
+.env.*
+config.json

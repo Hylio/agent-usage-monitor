@@ -1,0 +1,17 @@
+{
+  "name": "agent-usage-monitor",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build:types": "npm -w @agent-usage/shared-types run build",
+    "build:collector": "npm -w @agent-usage/collector run build",
+    "build:ui:mcp": "npm -w @agent-usage/ui run build:mcp",
+    "build:ui:tray": "npm -w @agent-usage/ui run build:tray",
+    "build:mcp": "npm -w @agent-usage/mcp-server run build",
+    "build:all": "npm run build:types && npm run build:collector && npm run build:ui:mcp && npm run build:ui:tray && npm run build:mcp",
+    "deploy:plugin": "npm run build:all && node scripts/deploy-plugin.mjs"
+  }
+}
