@@ -101,9 +101,10 @@ function collectAntigravityLocalTokens(now: Date): LocalTokenStats {
           const bucket = dailyMap.get(dateKey);
           if (!bucket) continue;
 
-          const inp = Number(obj.input_tokens || 0);
+          const nonCacheInp = Number(obj.input_tokens || 0);
           const cache = Number(obj.cache_read_tokens || 0);
           const out = Number(obj.output_tokens || 0);
+          const inp = nonCacheInp + cache;
           const tot = inp + out;
 
           bucket.inputTokens += inp;
@@ -145,55 +146,142 @@ function collectAntigravityLocalTokens(now: Date): LocalTokenStats {
   };
 }
 
-async function fetchLiveAntigravityQuota(): Promise<AntigravityQuotaCache | null> {
-  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-  const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
-  if (!csrf || !addr) return null;
+interface LsEndpointCandidate {
+  addr: string;
+  csrf: string;
+  pid?: number;
+}
 
-  const url = `http://${addr}/exa.language_server_pb.LanguageServerService/GetUserStatus`;
-  const res = await fetchJsonWithTimeout<AgyUserStatusResponse>(
-    url,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-codeium-csrf-token': csrf,
-      },
-      body: '{}',
-    },
-    5000
-  );
+function isProcessAlive(pid?: number): boolean {
+  if (!pid || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means process exists but owned by another context; ESRCH means dead
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
 
-  if (!res.ok || !res.data?.userStatus) return null;
-
-  const us = res.data.userStatus;
-  const configs = us.cascadeModelConfigData?.clientModelConfigs ?? [];
-  const models: ModelQuotaItem[] = [];
+function discoverLsCandidates(): LsEndpointCandidate[] {
+  const candidates: LsEndpointCandidate[] = [];
   const seen = new Set<string>();
 
-  for (const cfg of configs) {
-    if (!cfg.label || !cfg.quotaInfo || typeof cfg.quotaInfo.remainingFraction !== 'number') {
-      continue;
-    }
-    if (seen.has(cfg.label)) continue;
-    seen.add(cfg.label);
-    const remainingPercent = clampPercent(cfg.quotaInfo.remainingFraction * 100);
-    models.push({
-      label: cfg.label,
-      remainingPercent,
-      usedPercent: clampPercent(100 - remainingPercent),
-      resetAt: cfg.quotaInfo.resetTime,
-    });
+  const envCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  const envAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  if (envCsrf && envAddr) {
+    candidates.push({ addr: envAddr, csrf: envCsrf });
+    seen.add(envAddr);
   }
 
-  const cache: AntigravityQuotaCache = {
-    updatedAt: new Date().toISOString(),
-    planName: us.planStatus?.planInfo?.planName,
-    tierName: us.userTier?.name,
-    models,
-  };
-  writeAntigravityQuotaCache(cache);
-  return cache;
+  const daemonDir = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
+  if (fs.existsSync(daemonDir)) {
+    try {
+      const files = fs
+        .readdirSync(daemonDir)
+        .filter((name) => /^hub_\d+\.json$/i.test(name))
+        .map((name) => {
+          const full = path.join(daemonDir, name);
+          let mtimeMs = 0;
+          try {
+            mtimeMs = fs.statSync(full).mtimeMs;
+          } catch {
+            mtimeMs = 0;
+          }
+          return { full, mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+      const aliveCandidates: LsEndpointCandidate[] = [];
+      const fallbackCandidates: LsEndpointCandidate[] = [];
+
+      for (const f of files.slice(0, 12)) {
+        try {
+          const manifest = JSON.parse(fs.readFileSync(f.full, 'utf-8')) as {
+            pid?: number;
+            httpPort?: number;
+            csrfToken?: string;
+          };
+          if (!manifest.httpPort || !manifest.csrfToken) continue;
+          const addr = `127.0.0.1:${manifest.httpPort}`;
+          if (seen.has(addr)) continue;
+          seen.add(addr);
+          const item: LsEndpointCandidate = {
+            addr,
+            csrf: manifest.csrfToken,
+            pid: manifest.pid,
+          };
+          if (isProcessAlive(manifest.pid)) {
+            aliveCandidates.push(item);
+          } else {
+            fallbackCandidates.push(item);
+          }
+        } catch {
+          // Ignore unreadable manifest
+        }
+      }
+
+      candidates.push(...aliveCandidates, ...fallbackCandidates.slice(0, 2));
+    } catch {
+      // Ignore daemon scan errors
+    }
+  }
+
+  return candidates;
+}
+
+async function fetchLiveAntigravityQuota(): Promise<AntigravityQuotaCache | null> {
+  const candidates = discoverLsCandidates();
+  if (candidates.length === 0) return null;
+
+  for (const cand of candidates) {
+    const url = `http://${cand.addr}/exa.language_server_pb.LanguageServerService/GetUserStatus`;
+    const res = await fetchJsonWithTimeout<AgyUserStatusResponse>(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-codeium-csrf-token': cand.csrf,
+        },
+        body: '{}',
+      },
+      2500
+    );
+
+    if (!res.ok || !res.data?.userStatus) continue;
+
+    const us = res.data.userStatus;
+    const configs = us.cascadeModelConfigData?.clientModelConfigs ?? [];
+    const models: ModelQuotaItem[] = [];
+    const seen = new Set<string>();
+
+    for (const cfg of configs) {
+      if (!cfg.label || !cfg.quotaInfo || typeof cfg.quotaInfo.remainingFraction !== 'number') {
+        continue;
+      }
+      if (seen.has(cfg.label)) continue;
+      seen.add(cfg.label);
+      const remainingPercent = clampPercent(cfg.quotaInfo.remainingFraction * 100);
+      models.push({
+        label: cfg.label,
+        remainingPercent,
+        usedPercent: clampPercent(100 - remainingPercent),
+        resetAt: cfg.quotaInfo.resetTime,
+      });
+    }
+
+    const cache: AntigravityQuotaCache = {
+      updatedAt: new Date().toISOString(),
+      planName: us.planStatus?.planInfo?.planName,
+      tierName: us.userTier?.name,
+      models,
+    };
+    writeAntigravityQuotaCache(cache);
+    return cache;
+  }
+
+  return null;
 }
 
 export async function collectAntigravity(config: MonitorConfig): Promise<ProviderSnapshot> {
@@ -213,10 +301,10 @@ export async function collectAntigravity(config: MonitorConfig): Promise<Provide
       quotaSource = 'shared-cache';
       const ageMin = Math.round((now.getTime() - new Date(cached.updatedAt).getTime()) / 60000);
       if (ageMin > 30) {
-        statusNote = `配额快照来自 ${ageMin} 分钟前（在反重力中打开插件可实时刷新）`;
+        statusNote = `Antigravity 未运行，当前显示 ${ageMin} 分钟前的配额快照`;
       }
     } else {
-      statusNote = '当前仅显示本机 Token 统计；在 Antigravity 内打开插件一次即可同步云端配额';
+      statusNote = 'Antigravity 未运行，当前仅显示本机 Token 统计';
     }
   }
 
